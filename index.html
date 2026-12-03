@@ -26,6 +26,12 @@
   #stageWrap { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 8px; }
   #stage { position: relative; max-width: 100%; max-height: 100%; background: #000; border-radius: 6px;
     overflow: hidden; touch-action: none; }
+  video[hidden] { display: none; }
+  #stage.dual { display: flex; flex-direction: column; }
+  #stage.dual video { height: auto; min-height: 0; }
+  #dual.on { border-color: var(--accent); color: var(--accent); }
+  #toast { position: absolute; top: 36px; left: 8px; right: 8px; text-align: center; font-size: 13px;
+    background: rgba(0,0,0,.7); color: #fff; padding: 8px 10px; border-radius: 8px; display: none; pointer-events: none; }
   video { display: block; width: 100%; height: 100%; object-fit: fill; transform-origin: center center; }
   #overlay { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain;
     pointer-events: none; opacity: .4; display: none; }
@@ -56,13 +62,13 @@
   button.lbl { border: 0; font-size: 13px; color: var(--muted); }
   button:focus-visible, .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   #shutterRow { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; justify-items: center; }
-  .slot { width: 48px; height: 48px; }
+  .slot { width: 48px; height: 48px; display: grid; place-items: center; }
   #flip { width: 48px; height: 48px; border-radius: 50%; padding: 0; display: grid; place-items: center; }
   #shutter { width: 68px; height: 68px; border-radius: 50%; border: 4px solid var(--text);
     background: var(--text); box-shadow: inset 0 0 0 4px var(--panel); padding: 0; }
   #shutter:active { background: var(--accent); }
-  #thumb { position: absolute; left: 10px; bottom: 10px; width: 48px; height: 48px; border-radius: 8px;
-    object-fit: cover; border: 1px solid rgba(255,255,255,.5); background: #000; display: none; }
+  #thumb { width: 48px; height: 48px; border-radius: 8px; object-fit: cover;
+    border: 1px solid var(--line); background: #000; display: none; }
   input[type=file] { display: none; }
 
   /* Landscape: settings column on the left of the panel, shutter column on the far right.
@@ -76,6 +82,8 @@
     #settings { flex: 1; min-width: 0; overflow-y: auto; }
     #topBar { flex-direction: column; }
     .lbl { min-width: 92px; }
+    /* Zoom stays at the same physical spot (bottom-center when upright = right-middle when sideways) */
+    #zoomBar { left: auto; right: 10px; bottom: auto; top: 50%; transform: translateY(-50%); flex-direction: column; }
     #shutterRow { display: flex; flex-direction: column-reverse; justify-content: center; align-items: center;
       gap: 22px; align-self: stretch; }
   }
@@ -85,14 +93,15 @@
 <div id="stageWrap">
   <div id="stage" style="aspect-ratio: 3/4;">
     <video id="video" autoplay playsinline muted></video>
+    <video id="video2" autoplay playsinline muted hidden></video>
     <img id="overlay" alt="">
     <div id="res"></div>
-    <img id="thumb" alt="Last photo">
     <div id="zoomBar" role="group" aria-label="Zoom">
       <button type="button" data-z="0.5">0.5×</button>
       <button type="button" data-z="1" class="active">1×</button>
       <button type="button" data-z="2">2×</button>
     </div>
+    <div id="toast"></div>
     <div id="msg">Starting camera…</div>
   </div>
 </div>
@@ -103,6 +112,7 @@
     <label class="btn" for="pick">Choose overlay</label>
     <input id="pick" type="file" accept="image/*">
     <button id="mirrorOv" type="button">Mirror overlay</button>
+    <button id="dual" type="button">Dual camera</button>
     </div>
     <div class="row slider">
       <button class="lbl" id="opLbl" type="button">Overlay 40%</button>
@@ -114,7 +124,7 @@
     </div>
   </div>
   <div id="shutterRow">
-    <div class="slot" aria-hidden="true"></div><!-- reserved for a future button -->
+    <div class="slot"><img id="thumb" alt="Last photo"></div>
     <button id="shutter" type="button" aria-label="Take photo"></button>
     <button id="flip" type="button" aria-label="Flip camera">
       <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -132,7 +142,8 @@ const $ = id => document.getElementById(id);
 const video = $('video'), stage = $('stage'), overlay = $('overlay'), msg = $('msg'), thumb = $('thumb');
 const brightEl = $('bright');
 const zoomBtns = [...document.querySelectorAll('#zoomBar button')];
-let facing = 'environment', stream = null, track = null;
+const video2 = $('video2');
+let facing = 'environment', stream = null, stream2 = null, track = null, dual = false;
 let mirrored = false, lastUrl = null;
 let hwZoom = false;      // true when the camera itself supports zoom
 let zoom = 1;
@@ -141,7 +152,25 @@ let brightness = 0;      // -50..50, maps to a 0.5x..1.5x multiplier
 const factor = () => 1 + brightness / 100;
 
 /* ---------- camera ---------- */
+function toast(t) {
+  const el = $('toast');
+  el.textContent = t; el.style.display = 'block';
+  clearTimeout(toast.t);
+  toast.t = setTimeout(() => { el.style.display = 'none'; }, 5000);
+}
+
+function leaveDualUI() {
+  dual = false;
+  if (stream2) { stream2.getTracks().forEach(t => t.stop()); stream2 = null; }
+  video2.srcObject = null; video2.hidden = true; video2.style.flex = '';
+  video.style.flex = '';
+  stage.classList.remove('dual');
+  $('dual').classList.remove('on');
+  $('zoomBar').style.display = '';
+}
+
 async function startCamera() {
+  leaveDualUI();
   if (stream) stream.getTracks().forEach(t => t.stop());
   msg.style.display = 'flex';
   msg.textContent = 'Starting camera…';
@@ -161,17 +190,31 @@ async function startCamera() {
 }
 
 function sizeStage() {
+  if (dual) { layoutDual(); return; }
   if (!video.videoWidth) return;
   // The stage matches the true frame shape, so what you see is what is captured.
   stage.style.aspectRatio = video.videoWidth + ' / ' + video.videoHeight;
   updateInfo();
 }
 function updateInfo() {
-  if (!video.videoWidth) return;
+  if (dual || !video.videoWidth) return;
   $('res').textContent = video.videoWidth + ' × ' + video.videoHeight + '  ·  ' + zoom.toFixed(1) + '×';
 }
 video.addEventListener('loadedmetadata', sizeStage);
 video.addEventListener('resize', sizeStage);
+video2.addEventListener('loadedmetadata', sizeStage);
+video2.addEventListener('resize', sizeStage);
+
+// Dual mode: the two frames are stacked, one above the other, in the same proportions as the saved photo.
+function layoutDual() {
+  const w = video.videoWidth, h1 = video.videoHeight, w2 = video2.videoWidth, h2 = video2.videoHeight;
+  if (!dual || !w || !w2) return;
+  const h2s = w * h2 / w2;
+  stage.style.aspectRatio = w + ' / ' + (h1 + h2s);
+  video.style.flex = h1 + ' 1 0';
+  video2.style.flex = h2s + ' 1 0';
+  $('res').textContent = 'Dual  ·  ' + w + ' × ' + Math.round(h1 + h2s);
+}
 
 /* ---------- zoom presets: 0.5x, 1x, 2x only ---------- */
 let zMin = 1, zMax = 2;
@@ -210,7 +253,7 @@ zoomBtns.forEach(b => b.addEventListener('click', () => applyZoom(+b.dataset.z))
 let pinch = null;
 const dist = t => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
 stage.addEventListener('touchstart', e => {
-  if (e.touches.length === 2) pinch = { d: dist(e.touches), z: zoom };
+  if (e.touches.length === 2 && !dual) pinch = { d: dist(e.touches), z: zoom };
 }, { passive: false });
 stage.addEventListener('touchmove', e => {
   if (e.touches.length === 2 && pinch) {
@@ -224,7 +267,7 @@ stage.addEventListener('touchend', () => { pinch = null; });
 function applyBrightness(b) {
   brightness = b;
   brightEl.value = b;
-  video.style.filter = b === 0 ? 'none' : 'brightness(' + factor() + ')';
+  video.style.filter = video2.style.filter = b === 0 ? 'none' : 'brightness(' + factor() + ')';
   $('brLbl').textContent = 'Brightness ' + (b > 0 ? '+' : '') + b;
 }
 brightEl.addEventListener('input', e => applyBrightness(+e.target.value));
@@ -251,7 +294,40 @@ $('mirrorOv').addEventListener('click', () => {
   overlay.style.transform = mirrored ? 'scaleX(-1)' : 'none';
 });
 
+$('dual').addEventListener('click', async () => {
+  if (dual) { startCamera(); return; }
+  if (!stream) return;
+  const other = facing === 'environment' ? 'user' : 'environment';
+  try {
+    stream2 = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { exact: other } }, audio: false });
+    video2.hidden = false;
+    video2.srcObject = stream2;
+    await video2.play();
+    await new Promise(r => setTimeout(r, 500));
+    // Many phones stop the first camera when a second one starts; check both are still running.
+    const live = [stream, stream2].every(st => st.getVideoTracks().every(t => t.readyState === 'live'));
+    if (!live) throw new Error('single-camera');
+  } catch (e) {
+    toast('This phone or browser does not allow both cameras at once (' + (e.name || e.message) + ').');
+    startCamera();
+    return;
+  }
+  applyZoom(1);
+  dual = true;
+  stage.classList.add('dual');
+  $('dual').classList.add('on');
+  $('zoomBar').style.display = 'none';
+  layoutDual();
+});
+
 $('flip').addEventListener('click', () => {
+  if (dual) {                                   // swap which camera is on top
+    [stream, stream2] = [stream2, stream];
+    video.srcObject = stream; video2.srcObject = stream2;
+    track = stream.getVideoTracks()[0];
+    facing = facing === 'environment' ? 'user' : 'environment';
+    return;
+  }
   facing = facing === 'environment' ? 'user' : 'environment';
   startCamera();
 });
@@ -259,16 +335,26 @@ $('flip').addEventListener('click', () => {
 /* ---------- capture ---------- */
 $('shutter').addEventListener('click', () => {
   if (!video.videoWidth) return;
-  const vw = video.videoWidth, vh = video.videoHeight;
-  const crop = hwZoom ? 1 : zoom;                 // digital zoom crops the center
-  const cw = Math.round(vw / crop), ch = Math.round(vh / crop);
-  const sx = Math.round((vw - cw) / 2), sy = Math.round((vh - ch) / 2);
-
   const c = $('canvas');
-  c.width = cw; c.height = ch;
-  const ctx = c.getContext('2d', { willReadFrequently: brightness !== 0 });
-  // Only the video frame is drawn. The overlay and buttons are never added to the saved image.
-  ctx.drawImage(video, sx, sy, cw, ch, 0, 0, cw, ch);
+  let cw, ch, ctx;
+  // Only the video frames are drawn. The overlay and buttons are never added to the saved image.
+  if (dual && video2.videoWidth) {
+    const w = video.videoWidth, h1 = video.videoHeight;
+    const h2 = Math.round(w * video2.videoHeight / video2.videoWidth);
+    cw = w; ch = h1 + h2;
+    c.width = cw; c.height = ch;
+    ctx = c.getContext('2d', { willReadFrequently: brightness !== 0 });
+    ctx.drawImage(video, 0, 0, w, h1);
+    ctx.drawImage(video2, 0, h1, w, h2);
+  } else {
+    const vw = video.videoWidth, vh = video.videoHeight;
+    const crop = hwZoom ? 1 : zoom;               // digital zoom crops the center
+    cw = Math.round(vw / crop); ch = Math.round(vh / crop);
+    const sx = Math.round((vw - cw) / 2), sy = Math.round((vh - ch) / 2);
+    c.width = cw; c.height = ch;
+    ctx = c.getContext('2d', { willReadFrequently: brightness !== 0 });
+    ctx.drawImage(video, sx, sy, cw, ch, 0, 0, cw, ch);
+  }
 
   if (brightness !== 0) {
     const f = factor();
